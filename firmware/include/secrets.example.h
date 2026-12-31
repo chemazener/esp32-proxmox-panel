@@ -10,6 +10,9 @@
 // Must match the API_TOKEN set in the backend .env
 #define API_TOKEN  "YOUR_API_TOKEN"
 
+// Name shown in the graphics card block
+#define GPU_NAME   "GPU"
+
 // Opcional: si se define, ArduinoOTA exige password para flashear por WiFi.
 // Comentar / dejar sin definir para OTA abierto en la LAN.
 // #define OTA_PASSWORD "tu-password"
