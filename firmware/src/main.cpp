@@ -1,11 +1,11 @@
-// ESP32 VM Switcher v2 para el homelab de Chema.
+// ESP32 VM Switcher v3 (estadísticas del Proxmox cada segundo + selector de máquinas).
 // Hardware: LCDWIKI E32R40T (ESP32 + 4.0" 320x480 ST7796 + XPT2046 resistive touch).
-// Backend:  http://192.168.1.10:8088 (vm-switcher-api en el HOST Proxmox), endpoint /machines.
+// Backend:  vm-switcher-api (carpeta backend/) en el propio host Proxmox: /stats y /machines.
 //
 // Diferencias vs v1:
 //   * Lista DINÁMICA con todas las CTs+VMs visibles (excluye la del backend).
 //   * Tap corto = seleccionar; ENC/APG en el footer encienden/apagan la seleccionada.
-//   * Long-press (~900 ms) sobre una VM del grupo iGPU (102/103/105/107) = switch
+//   * Long-press (~900 ms) sobre una VM del grupo iGPU = switch
 //     (apaga la activa del grupo + arranca esta). Compatible con v1.
 //   * Scroll de la lista con flechas ^/v del footer.
 //   * OTA habilitado (ArduinoOTA), por si el panel está donde no llega el USB.
@@ -17,7 +17,11 @@
 #include <SPI.h>
 #include <TFT_eSPI.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include "secrets.h"
+#ifndef GPU_NAME
+#define GPU_NAME "GPU"          // nombre que sale en el bloque de la gráfica (secrets.h)
+#endif
 
 // ---------- TFT ----------
 TFT_eSPI tft = TFT_eSPI();
@@ -68,40 +72,20 @@ int     scrollOffset = 0;
 String  statusLine = "Iniciando...";
 bool    needsRedraw = true;
 
-// ---------- Ocupación (dashboard por defecto) ----------
-struct Occ {
-    int  id;
-    char kind[3];
-    char label[16];
-    int  cpu;   // %
-    int  mem;   // %
-    int  gpu;   // % sm
-    int  disk;  // %
-};
-Occ occ[MAX_MACHINES];
-int nOcc = 0;
-
-// Stats del HOST Proxmox (para la barra inferior del dashboard)
-float hostMemAvailGB = 0, hostMemTotalGB = 0, hostLoad = 0;
-float hostDiskUsedGB = 0, hostDiskTotalGB = 0;   // disco duro del host (zpool)
-int   hostGpu = 0;        // % uso agregado de la GPU del host
-char hostName[24] = "";   // nombre del host PVE (llega en /occupancy)
-int   hostCpus = 1;
-bool  hostIdle = false;   // host sin teclado/ratón (llega en /occupancy) -> apagar pantalla
+bool  hostIdle = false;   // host sin teclado/ratón (llega en /stats) -> apagar pantalla
 
 // Backlight / apagado por inactividad del host
 bool  blOn = true;                         // estado actual del backlight del panel
 #define BL_TOUCH_GRACE_MS 120000UL         // tras tocar, mantener 2 min aunque el host esté idle
 static void setBacklight(bool on);         // fwd decl (definida antes de setup)
 
-// Modo de UI: 0 = dashboard de ocupación (por defecto), 1 = selector de MVs.
+// Modo de UI: 0 = estadísticas del host (por defecto), 1 = selector de MVs.
 int uiMode = 0;
 unsigned long lastActivityMs = 0;   // para auto-volver al dashboard tras inactividad
 
 // ---------- Forward decls ----------
-bool pollOccupancy();
-void drawDashboard();
-void drawOccRow(int y, const Occ& o);
+bool pollStats();
+void drawStats();
 void connectWiFi();
 void setupOTA();
 bool pollMachines();
@@ -229,51 +213,6 @@ bool doStart(int vmid)  { return _postSimple(String("/start/")  + vmid, "ENC",  
 bool doStop(int vmid)   { return _postSimple(String("/stop/")   + vmid, "APG",    vmid); }
 bool doSwitch(int vmid) { return _postSimple(String("/switch/") + vmid, "Switch", vmid); }
 
-// ---------- Ocupación (GET /occupancy) ----------
-bool pollOccupancy() {
-    if (WiFi.status() != WL_CONNECTED) { statusLine = "WiFi caida"; return false; }
-    HTTPClient http;
-    http.setTimeout(5000);
-    http.begin(apiUrl("/occupancy"));
-    http.addHeader("X-API-Key", API_TOKEN);
-    int code = http.GET();
-    if (code != 200) { statusLine = String("API err ") + code; http.end(); return false; }
-    String body = http.getString();
-    http.end();
-
-    JsonDocument doc;
-    if (deserializeJson(doc, body)) { statusLine = "JSON err"; return false; }
-
-    int n = 0;
-    for (JsonObject m : doc["machines"].as<JsonArray>()) {
-        if (n >= MAX_MACHINES) break;
-        occ[n].id  = m["id"].as<int>();
-        const char* k  = m["kind"].as<const char*>();  if (!k) k = "?";
-        const char* lb = m["label"].as<const char*>(); if (!lb) lb = "?";
-        strlcpy(occ[n].kind,  k,  sizeof(occ[n].kind));
-        strlcpy(occ[n].label, lb, sizeof(occ[n].label));
-        occ[n].cpu = m["cpu"].as<float>();
-        occ[n].mem = m["mem"].as<float>();
-        occ[n].gpu = m["gpu"].as<int>();
-        occ[n].disk = m["disk"].as<float>();
-        n++;
-    }
-    nOcc = n;
-    // Stats del host (RAM libre + carga) para la barra inferior
-    hostMemAvailGB = doc["host"]["mem_avail_mb"].as<float>() / 1024.0f;
-    hostMemTotalGB = doc["host"]["mem_total_mb"].as<float>() / 1024.0f;
-    hostLoad       = doc["host"]["load1"].as<float>();
-    hostCpus       = doc["host"]["cpus"].as<int>();
-    if (hostCpus < 1) hostCpus = 1;
-    const char* hn = doc["host"]["name"] | "";
-    if (hn && hn[0]) { strncpy(hostName, hn, sizeof(hostName) - 1); hostName[sizeof(hostName) - 1] = 0; }
-    hostDiskUsedGB  = doc["host"]["disk_used_gb"].as<float>();
-    hostDiskTotalGB = doc["host"]["disk_total_gb"].as<float>();
-    hostGpu         = doc["host"]["gpu"].as<int>();
-    hostIdle        = doc["host"]["idle"] | false;
-    return true;
-}
-
 // ---------- Helpers ----------
 int findIdx(int vmid) {
     for (int i = 0; i < nMachines; i++) if (machines[i].id == vmid) return i;
@@ -324,8 +263,8 @@ void handleTouch() {
     if (sy < HEADER_H) {
         uiMode = 0;
         needsRedraw = true;
-        pollOccupancy();
-        drawDashboard();
+        pollStats();
+        drawStats();
         uint16_t dx, dy; while (tft.getTouch(&dx, &dy, 100)) delay(20);
         return;
     }
@@ -529,151 +468,15 @@ void drawFullUI() {
     needsRedraw = false;
 }
 
-// ---------- Dashboard de ocupación ----------
-// Color base fijo por métrica (mismo en máquinas y en total).
-// 1ª letra: C=CPU, M/R=MEM/RAM, G=GPU, D/H=DISK/HDD.
-static void metricRGB(char m, uint8_t &r, uint8_t &g, uint8_t &b) {
-    switch (m) {
-        case 'C':            r = 255; g =  80; b =  70; break;  // CPU  rojo
-        case 'M': case 'R':  r = 100; g = 180; b = 255; break;  // MEM/RAM azul (claro)
-        case 'G':            r = 255; g = 215; b =  0; break;  // GPU  amarillo
-        case 'D': case 'H':  r =  80; g = 220; b = 110; break;  // DISK/HDD verde
-        default:             r = g = b = 150; break;
-    }
+// ---------- Orientación: se guarda en la placa y se cambia con GET /girar (ver tools/girar.py) ----------
+bool leerUsbAbajo() { Preferences p; p.begin("panel", true); bool v = p.getBool("usbabajo", false); p.end(); return v; }
+void guardarUsbAbajo(bool v) { Preferences p; p.begin("panel", false); p.putBool("usbabajo", v); p.end(); }
+void ponerOrientacion(bool usbAbajo) {
+    tft.setRotation(usbAbajo ? 0 : 2);
+    calData[4] = usbAbajo ? 4 : 2;      // el táctil gira con la imagen
+    tft.setTouch(calData);
 }
-
-// Rellena una barra con GRADIENTE horizontal (oscuro→claro) del color de la
-// métrica; la longitud rellena = pct. El extremo izquierdo es el más oscuro y el
-// frente de llenado el más claro -> cuanto más llena, más clara se ve la barra.
-static void fillMetricBar(int x, int y, int w, int h, char m, int pct) {
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    uint8_t r, g, b; metricRGB(m, r, g, b);
-    int fw = w * pct / 100;
-    int den = (fw > 1) ? (fw - 1) : 1;
-    for (int i = 0; i < fw; i++) {
-        float k = 0.35f + 0.65f * i / den;   // oscuro a la izquierda -> más claro en el frente
-        tft.drawFastVLine(x + i, y, h, tft.color565((uint8_t)(r * k), (uint8_t)(g * k), (uint8_t)(b * k)));
-    }
-}
-
-static void drawMiniBar(int x, int y, int w, const char* lbl, int pct) {
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    tft.setTextSize(1);
-    tft.setTextColor(COL_DIM, COL_ROW_BG);
-    tft.setCursor(x, y);
-    tft.print(lbl);                       // "C" / "M" / "G"
-    int bx = x + 12;
-    int bw = w - 12 - 34;
-    tft.drawRoundRect(bx, y - 1, bw, 9, 3, tft.color565(45, 55, 75));
-    fillMetricBar(bx + 1, y, bw - 2, 7, lbl[0], pct);
-    char v[6];
-    snprintf(v, sizeof(v), "%d%%", pct);
-    tft.setTextColor(COL_FG, COL_ROW_BG);
-    tft.setCursor(bx + bw + 4, y);
-    tft.print(v);
-}
-
-void drawOccRow(int y, const Occ& o) {
-    int x = 8, w = SCR_W - 16, h = 54;
-    tft.fillRoundRect(x, y, w, h, 8, COL_ROW_BG);
-    tft.drawRoundRect(x, y, w, h, 8, tft.color565(45, 55, 75));
-    // título: kind+id (acento) + label — tamaño 2 (más grande)
-    tft.setTextSize(2);
-    tft.setTextColor(COL_ACCENT, COL_ROW_BG);
-    tft.setCursor(x + 6, y + 4);
-    tft.printf("%s%d ", o.kind, o.id);       // espacio tras el id -> "VM103 OFFICE"
-    tft.setTextColor(COL_FG, COL_ROW_BG);
-    char lbl[12];
-    strncpy(lbl, o.label, sizeof(lbl) - 1);
-    lbl[sizeof(lbl) - 1] = 0;
-    tft.print(lbl);                          // continúa desde el cursor (sin solaparse)
-    // 4 barras en 2x2: C/M izquierda, G/D derecha
-    int halfW = (w - 12) / 2;
-    int lx = x + 6, rx = x + 6 + halfW;
-    // mismo orden que el resumen del host (RAM, CPU, ... , DISK)
-    drawMiniBar(lx, y + 26, halfW, "M", o.mem);   // RAM
-    drawMiniBar(rx, y + 26, halfW, "C", o.cpu);   // CPU
-    drawMiniBar(lx, y + 40, halfW, "G", o.gpu);   // GPU
-    drawMiniBar(rx, y + 40, halfW, "D", o.disk);  // DISK
-}
-
-void drawDashboard() {
-    static int prevN = -1;
-    if (needsRedraw || prevN != nOcc) {
-        tft.fillScreen(COL_BG);
-        tft.setTextColor(COL_FG, COL_BG);
-        tft.setTextSize(2);
-        tft.setCursor(8, 6);
-        if (hostName[0]) tft.printf("HOMELAB:%s", hostName);
-        else             tft.print("HOMELAB");
-        tft.setTextSize(1);
-        tft.setCursor(8, 30);
-        if (WiFi.status() == WL_CONNECTED) {
-            tft.setTextColor(COL_DIM, COL_BG);
-            tft.printf("%s  toca->selector", WiFi.localIP().toString().c_str());
-        } else {
-            tft.setTextColor(COL_ERR, COL_BG);
-            tft.print("WiFi off");
-        }
-        tft.drawFastHLine(0, HEADER_H - 1, SCR_W, COL_DIM);
-        needsRedraw = false;
-        prevN = nOcc;
-    }
-    int y = HEADER_H + 4;
-    const int rowH = 58;
-    const int STATBAR_H = 94;
-    const int listBottom = SCR_H - STATBAR_H;   // deja sitio a las 2 líneas del host
-    for (int i = 0; i < nOcc && y + rowH <= listBottom; i++) {
-        drawOccRow(y, occ[i]);
-        y += rowH;
-    }
-    // limpiar resto de la zona de lista
-    if (y < listBottom) tft.fillRect(0, y, SCR_W, listBottom - y, COL_BG);
-
-    // ---- Barra inferior del HOST: RAM y carga con barras a COLOR ----
-    tft.fillRect(0, listBottom, SCR_W, STATBAR_H, COL_ROW_BG);
-    tft.drawFastHLine(0, listBottom, SCR_W, COL_ACCENT);
-    tft.setTextSize(2);
-    const int lblX = 6, barX = 46, valW = 110;
-    const int barW = SCR_W - barX - valW - 6;
-    // Fila 1 — RAM: barra = % de RAM USADA (verde<50 / naranja<80 / rojo>=80)
-    int memUsedPct = (hostMemTotalGB > 0.1f)
-        ? (int)((hostMemTotalGB - hostMemAvailGB) / hostMemTotalGB * 100.0f + 0.5f) : 0;
-    int ry = listBottom + 6;
-    tft.setTextColor(COL_DIM, COL_ROW_BG); tft.setCursor(lblX, ry); tft.print("RAM");
-    tft.drawRoundRect(barX, ry - 1, barW, 16, 3, tft.color565(45, 55, 75));
-    fillMetricBar(barX + 1, ry, barW - 2, 14, 'R', memUsedPct);
-    tft.setTextColor(COL_FG, COL_ROW_BG); tft.setCursor(barX + barW + 4, ry);
-    // etiqueta = RAM USADA/total, para que coincida con el relleno de la barra
-    tft.printf("%.0f/%.0fGB", hostMemTotalGB - hostMemAvailGB, hostMemTotalGB);
-    // Fila 2 — CPU: barra = carga / núcleos
-    int loadPct = (int)(hostLoad / hostCpus * 100.0f + 0.5f);
-    if (loadPct > 100) loadPct = 100;
-    int ly = listBottom + 28;
-    tft.setTextColor(COL_DIM, COL_ROW_BG); tft.setCursor(lblX, ly); tft.print("CPU");
-    tft.drawRoundRect(barX, ly - 1, barW, 16, 3, tft.color565(45, 55, 75));
-    fillMetricBar(barX + 1, ly, barW - 2, 14, 'C', loadPct);
-    tft.setTextColor(COL_FG, COL_ROW_BG); tft.setCursor(barX + barW + 4, ly);
-    tft.printf("%d%%", loadPct);
-    // Fila 3 — GPU: uso agregado de la GPU del host (mismo orden que las máquinas)
-    int gy = listBottom + 50;
-    tft.setTextColor(COL_DIM, COL_ROW_BG); tft.setCursor(lblX, gy); tft.print("GPU");
-    tft.drawRoundRect(barX, gy - 1, barW, 16, 3, tft.color565(45, 55, 75));
-    fillMetricBar(barX + 1, gy, barW - 2, 14, 'G', hostGpu);
-    tft.setTextColor(COL_FG, COL_ROW_BG); tft.setCursor(barX + barW + 4, gy);
-    tft.printf("%d%%", hostGpu);
-    // Fila 4 — HDD: barra = % de disco duro USADO del host (zpool)
-    int diskPct = (hostDiskTotalGB > 0.1f)
-        ? (int)(hostDiskUsedGB / hostDiskTotalGB * 100.0f + 0.5f) : 0;
-    int hy = listBottom + 72;
-    tft.setTextColor(COL_DIM, COL_ROW_BG); tft.setCursor(lblX, hy); tft.print("HDD");
-    tft.drawRoundRect(barX, hy - 1, barW, 16, 3, tft.color565(45, 55, 75));
-    fillMetricBar(barX + 1, hy, barW - 2, 14, 'H', diskPct);
-    tft.setTextColor(COL_FG, COL_ROW_BG); tft.setCursor(barX + barW + 4, hy);
-    tft.printf("%.0f/%.0fGB", hostDiskUsedGB, hostDiskTotalGB);
-}
+#include "estadisticas.h"
 
 // ---------- Backlight (apagado por inactividad del host) ----------
 static void setBacklight(bool on) {
@@ -682,7 +485,7 @@ static void setBacklight(bool on) {
     digitalWrite(TFT_BL, on ? HIGH : LOW);
     if (on) {                       // al reencender, repintar la vista actual
         needsRedraw = true;
-        if (uiMode == 0) drawDashboard();
+        if (uiMode == 0) drawStats();
         else             drawFullUI();
     }
 }
@@ -691,31 +494,34 @@ static void setBacklight(bool on) {
 void setup() {
     Serial.begin(115200);
     delay(200);
-    Serial.println("\n=== ESP32 VM Switcher v2 ===");
+    Serial.println("\n=== ESP32 VM Switcher v3 ===");
 
     pinMode(TFT_BL, OUTPUT);
     digitalWrite(TFT_BL, HIGH);
     tft.init();
-    tft.setRotation(2);   // 180° respecto a v1 (antes 0)
+    spr.setColorDepth(16);
+    spr.createSprite(SCR_W, ST_H_MAX);   // antes del WiFi, con la memoria aún entera
+    ponerOrientacion(leerUsbAbajo());   // USB arriba (de siempre) o abajo (en la peana)
     tft.fillScreen(TFT_BLACK);
-    tft.setTouch(calData);
 
     drawFullUI();
     connectWiFi();
     setupOTA();
+    setupCaptura();
     pollMachines();
     if (selectedId < 0 && activeIgpu > 0) selectedId = activeIgpu;
-    // Arrancar en el dashboard de ocupación (modo por defecto).
+    // Arrancar en las estadísticas del host (modo por defecto).
     uiMode = 0;
     lastActivityMs = millis();
     needsRedraw = true;
-    pollOccupancy();
-    drawDashboard();
+    pollStats();
+    drawStats();
 }
 
 unsigned long lastPoll = 0;
 void loop() {
     ArduinoOTA.handle();
+    webCaptura.handleClient();
     handleTouch();
 
     // Backlight: apagar si el host lleva idle (sin teclado/ratón) y no se ha
@@ -726,16 +532,17 @@ void loop() {
     if (uiMode == 1 && millis() - lastActivityMs > 30000) {
         uiMode = 0;
         needsRedraw = true;
-        pollOccupancy();
-        drawDashboard();
+        pollStats();
+        drawStats();
     }
 
-    unsigned long interval = (uiMode == 0) ? 2500 : 3000;
-    if (millis() - lastPoll > interval) {
-        lastPoll = millis();
+    unsigned long interval = (uiMode == 0) ? 1000 : 3000;
+    if (millis() - lastPoll >= interval) {
+        // cadencia fija: si vamos en hora se suma el intervalo, así no se acumula retraso
+        lastPoll = (millis() - lastPoll < 2 * interval) ? lastPoll + interval : millis();
         if (uiMode == 0) {
-            pollOccupancy();
-            if (blOn) drawDashboard();   // no repintar con la pantalla apagada
+            pollStats();
+            if (blOn) drawStats();   // no repintar con la pantalla apagada
         } else {
             bool ok = pollMachines();
             if (!blOn) { /* pantalla apagada: no pintar */ }

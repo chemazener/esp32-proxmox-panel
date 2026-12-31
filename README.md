@@ -1,78 +1,94 @@
+**English** | [Español](README.es.md)
+
 # esp32-proxmox-panel
 
-A **touch panel for a Proxmox VE host**: an ESP32 with a 4" touch screen that lists every VM and
-LXC container and lets you start / stop (and iGPU-switch) them from the screen — no browser, no SSH.
+A **desk touch panel for a Proxmox VE host**: an ESP32 with a 4" touch screen that shows how the server
+is doing, second by second, and lets you start, stop and iGPU-switch its VMs and LXC containers.
 
 <p align="center">
-  <img src="docs/occupancy-dashboard.jpg" alt="Occupancy dashboard: live CPU/RAM/GPU per machine" width="270">
+  <img src="docs/stats-dashboard.png" alt="Stats screen: CPU, GPU, memory, disk, network and top machines" width="250">
   &nbsp;&nbsp;
-  <img src="docs/panel-running.jpg" alt="The machine selector listing Proxmox VMs and CTs" width="270">
+  <img src="docs/stand-front.jpg" alt="3D view of the panel in its desk stand" width="375">
 </p>
-<p align="center"><sub>Default view: live per-machine <b>CPU / RAM / GPU</b> occupancy · tap to open the machine selector</sub></p>
+<p align="center"><sub>Left: real screen capture · Right: 3D view of the printable desk stand</sub></p>
 
-The panel is a thin WiFi client; all the Proxmox logic lives in a small FastAPI backend that talks to
-the host over SSH using `qm` and `pct`.
+```mermaid
+flowchart LR
+  P["ESP32 panel<br>touch UI over WiFi"] -->|"HTTP + X-API-Key"| A["vm-switcher-api<br>FastAPI, port 8088"]
+  A -->|"/proc, /sys, nvidia-smi"| H["Proxmox VE host"]
+  A -->|"qm / pct"| M["VMs and containers"]
+```
 
-![Architecture](docs/architecture.png)
+The panel is a thin client. The API runs **on the Proxmox host itself**, reads its sensors and runs `qm` / `pct`.
 
 ## Features
 
-- **Occupancy dashboard (default view)**: one row per *running* VM/CT with live **CPU / RAM / GPU**
-  bars. **Tap the screen** to switch to the machine selector; tap the header (or wait 30 s) to return.
-  Powered by a new `/occupancy` endpoint (CPU/RAM from `pvesh`, per-machine GPU% via
-  `nvidia-smi pmon` cross-referenced with each process's cgroup).
-- **Dynamic list** of every VM and CT with live status, continuously refreshed.
-- **Start / stop** any machine from the screen (graceful ACPI shutdown).
-- **iGPU-group switch**: a long-press on a GPU-passthrough VM shuts down the active one and boots the
-  target — mutual exclusion for a shared passthrough GPU, done atomically.
-- **~millisecond latency**: the backend refreshes state in a background thread and serves from cache,
-  so the panel never waits for Proxmox's inventory.
-- **OTA firmware updates** over WiFi (after the first USB flash).
-- **Auto screen-off on host inactivity**: the panel backlight follows the host. When there is no
-  keyboard/mouse activity the display blanks (and wakes on activity or on a local touch), so the panel
-  sleeps together with the host's monitor. See [Auto screen-off](#auto-screen-off-on-host-inactivity).
-- **Custom 3D-printed case**, modeled parametrically in OpenSCAD from the board's official drawing.
+- **Stats screen (default view), refreshed every second**, with 150-second graphs:
+  - CPU: total and per-thread load, temperature, watts, GHz, voltage, load average, tasks and fans.
+  - NVIDIA GPU: load, temperature, watts, VRAM, clock and fan.
+  - RAM, ZFS cache and swap; disk space, temperature and throughput; network traffic.
+  - The three machines using the most CPU.
+- **Machine selector**: tap the screen to list every VM and CT, then start or stop it (graceful shutdown).
+  It returns to the stats after 30 s, or when you tap the header.
+- **iGPU-group switch**: a long press on a GPU-passthrough VM shuts down the active one and boots the target.
+- **Fast and light**: measurements are taken in the background, only while a panel is asking for them.
+- **Rotatable image**: flip picture and touch 180° over WiFi, so the USB port can sit at the top or the bottom.
+- **OTA firmware updates** over WiFi after the first USB flash.
+- **Auto screen-off** together with the host's monitor. See [below](#auto-screen-off-on-host-inactivity).
+- **Printable desk stand** with a hidden cable.
+
+The on-screen text is in Spanish.
 
 ## Repository layout
 
 | Folder | What |
 |---|---|
-| `firmware/` | PlatformIO project for the ESP32 (TFT_eSPI). `secrets.example.h` → copy to `secrets.h`. |
-| `backend/`  | `vm-switcher-api`, a FastAPI service (`/machines`, `/occupancy`, `/gpu`, `/start`, `/stop`, `/switch`, …). |
-| `case/`     | Two-part 3D-printable case (`base.stl` + `bezel.stl`) + parametric `e32r40t_case.scad`. |
-| `docs/`     | Architecture diagram and photos. |
-| `monitor-idle.py` | Optional host helper that blanks the host monitor **and** this panel on keyboard/mouse inactivity (`monitor-idle.service.example`). |
+| `firmware/` | PlatformIO project for the ESP32 (TFT_eSPI). Copy `secrets.example.h` to `secrets.h`. |
+| `firmware/tools/` | `girar.py` flips the image; `captura.py` saves a screenshot of the panel (needs Pillow). |
+| `backend/` | `vm-switcher-api`, a FastAPI service (`/stats`, `/machines`, `/start`, `/stop`, `/switch`, `/occupancy`, `/gpu`…). |
+| `case/` | Desk stand: three STL files and the parametric OpenSCAD source. |
+| `monitor-idle.py` | Optional host helper that blanks the host monitor **and** this panel on inactivity. |
 
 ## Hardware
 
 - **LCDWIKI E32R40T**: an ESP32-WROOM-32E with a 4" **320×480 ST7796** resistive touch display and USB-C.
-- A **Proxmox VE** host reachable over SSH from wherever the backend runs.
+- A **Proxmox VE** host. ZFS and an NVIDIA card are optional: without them those blocks show no data.
+  Sensors have been tested on one Intel host; missing ones read 0.
 
 ## Backend setup
 
+On the Proxmox host, as root:
+
 ```bash
-cd backend
+mkdir -p /opt/vm-switcher-api && cp backend/*.py backend/requirements.txt /opt/vm-switcher-api/
+cp backend/.env.example /opt/vm-switcher-api/.env          # then set API_TOKEN
+cd /opt/vm-switcher-api
+apt install -y python3-venv
 python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
-cp .env.example .env          # then edit .env
-./venv/bin/uvicorn main:app --host 0.0.0.0 --port 8088
 ```
 
-- Needs passwordless SSH to the Proxmox host as a user that can run `qm`/`pct`
-  (`ssh root@YOUR_PROXMOX_HOST "qm list"` must work).
-- Set `API_TOKEN` (a random shared secret) and `PVE_HOST` in `.env`.
-- Run it as a service with `backend/vm-switcher-api.service.example`.
+Then install `backend/vm-switcher-api.service.example` as `/etc/systemd/system/vm-switcher-api.service`
+and run `systemctl enable --now vm-switcher-api`.
+
+The network card, disk and ZFS pool are detected automatically; override them with `STATS_NIC`,
+`STATS_DISK` and `STATS_ZPOOL` in `.env`.
 
 ## Firmware setup
 
 ```bash
 cd firmware
 cp include/secrets.example.h include/secrets.h   # then edit secrets.h
-pio run -t upload                                 # first flash over USB
+pio run -t upload                                # first flash over USB
 ```
 
-Set your WiFi, the backend's `API_HOST`/`API_PORT` and the same `API_TOKEN` in `secrets.h`. TFT_eSPI
-is configured by the project-local `include/User_Setup.h` (the E32R40T pin map). After the first flash
-you can update over WiFi: `pio run -t upload --upload-port <panel-ip>`.
+Set your WiFi, `API_HOST` / `API_PORT`, the same `API_TOKEN` as the backend and, if you like, `GPU_NAME`.
+Later updates can go over WiFi: `pio run -t upload --upload-port <panel-ip>`.
+
+To put the USB port at the bottom, as the desk stand needs:
+
+```bash
+./tools/girar.py <panel-ip> abajo    # "arriba" = USB at the top (default)
+```
 
 ## Auto screen-off on host inactivity
 
@@ -85,7 +101,7 @@ How it works:
 1. **`monitor-idle.py`** runs on the Proxmox host (`monitor-idle.service.example`). It watches
    keyboard/mouse activity and writes `/run/monitor-idle.state` (`0` = active, `1` = idle), also
    blanking the host's own framebuffer.
-2. The **backend** reports that flag as `host.idle` in `/occupancy`.
+2. The **backend** reports that flag as `host.idle` in `/stats`.
 3. The **firmware** reads `host.idle` and drives the `TFT_BL` backlight accordingly.
 
 Detecting activity **through USB passthrough**: if your keyboard/mouse receiver is passed through to a
@@ -104,27 +120,27 @@ sudo systemctl enable --now monitor-idle.service
 > Note: the host can't read the real DPMS state of a monitor driven by a passthrough GPU, so screen-off
 > is approximated by "no input for `MONITOR_IDLE_S`". Set that to match your monitor's sleep timeout.
 
-## Case
+## Desk stand
 
-See [`case/`](case/) for STLs, the parametric OpenSCAD source and print/assembly instructions.
+<img src="docs/stand-back.jpg" alt="Back view, cable leaving through the rear slot" width="380"> <img src="docs/stand-exploded.jpg" alt="Exploded view" width="380">
 
-![Case — exploded](case/despiece.png)
+Portrait, tilted 12°, with the USB plug hidden inside the base. Three parts, no print supports, four M3×10
+screws. See [`case/`](case/). It replaces the earlier flat case, which had two faults: the bezel lip hit the
+PCB, and the screw posts were missing from the tray.
 
 ## Security notes
 
-- The `API_TOKEN` is a shared secret — keep the backend on a trusted LAN/VPN, not exposed to the
-  internet. It can start/stop your VMs.
-- The backend runs `qm`/`pct` over SSH as root on the Proxmox host; treat that host accordingly.
-- `secrets.h` and `.env` are gitignored — only the `.example` templates are committed. No IPs,
-  Wi-Fi credentials or tokens are included in this repo (the panel photo has its LAN IP redacted).
+- `API_TOKEN` is a shared secret over plain HTTP. Keep the API on a trusted LAN or VPN, never on the
+  internet: it can start and stop your VMs, and it runs as root on the host.
+- `secrets.h` and `.env` are gitignored; only the `.example` templates are committed.
+- Set `OTA_PASSWORD`, or anyone on your WiFi can reflash the panel.
 
 ## Also available as
 
-This project is also contributed upstream to the **ESP32 Cheap Yellow Display** community, where the
-E32R40T board is added as a variant:
+An earlier version was contributed to the **ESP32 Cheap Yellow Display** community:
 [witnessmenow/ESP32-Cheap-Yellow-Display#398](https://github.com/witnessmenow/ESP32-Cheap-Yellow-Display/pull/398).
 
 Built with [TFT_eSPI](https://github.com/Bodmer/TFT_eSPI) and [FastAPI](https://fastapi.tiangolo.com/).
 
 ---
-By [@chemazener](https://github.com/chemazener).
+By [@chemazener](https://github.com/chemazener) · [LoMásTrend.com](https://lomastrend.com/proyectos/panel-proxmox-esp32.html)

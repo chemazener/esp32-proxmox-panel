@@ -4,6 +4,7 @@ Endpoints:
   GET  /healthz                           -> liveness, sin auth
   GET  /status                            -> [retrocompat] solo las VMs del grupo iGPU + cual activa
   GET  /machines                          -> TODAS las CTs+VMs (excluyendo EXCLUDE_VMIDS) + flag igpu_group
+  GET  /stats                             -> medidas del host cada segundo (pantalla principal del panel)
   POST /start/{vmid}                      -> arranca CT o VM (autodetecta kind)
   POST /stop/{vmid}                       -> apaga CT o VM (graceful: shutdown ACPI / pct shutdown)
   POST /switch/{vmid}                     -> [retrocompat] apaga la activa del grupo iGPU + arranca destino
@@ -12,9 +13,8 @@ Endpoints:
 
 Auth: X-API-Key header (env API_TOKEN).
 Config opcional via env:
-  PVE_HOST=root@192.168.1.10
   EXCLUDE_VMIDS=100              (csv)
-  IGPU_GROUP=102,103,105,107     (csv: VMs que comparten iGPU UHD 630, exclusivas)
+  IGPU_GROUP=102,103,105,107     (csv: VMs que comparten iGPU, exclusivas)
 """
 from __future__ import annotations
 
@@ -28,8 +28,9 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 
+import stats_host
+
 API_TOKEN = os.environ.get("API_TOKEN", "")
-HOST = os.environ.get("PVE_HOST", "root@192.168.1.10")
 
 
 def _csv_ids(env_name: str, default: str) -> set[int]:
@@ -46,19 +47,16 @@ def _csv_ids(env_name: str, default: str) -> set[int]:
     return out
 
 
-EXCLUDE_VMIDS = _csv_ids("EXCLUDE_VMIDS", "100")     # CT 100 = backend host, no permitir auto-suicidio
-IGPU_GROUP    = _csv_ids("IGPU_GROUP",    "102,103,105,107")
+EXCLUDE_VMIDS = _csv_ids("EXCLUDE_VMIDS", "")
+IGPU_GROUP    = _csv_ids("IGPU_GROUP",    "")
 
 # Etiquetas cortas para algunos VMIDs (las que ya estaban en el firmware viejo).
 # Si una máquina no está aquí, el firmware mostrará su `name` directamente.
-LABELS = {
-    102: "GAME",
-    103: "OFFICE",
-    105: "SSD",
-    107: "OMARCHY",
+LABELS: dict[int, str] = {
+    # 102: "GAME",
 }
 
-app = FastAPI(title="VM Switcher API", version="0.3.2-host")
+app = FastAPI(title="VM Switcher API", version="0.4.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -371,7 +369,7 @@ def _pid_to_vmid(pid):
 
 
 def _gpu_per_vmid():
-    """{vmid: sm%} sumando sm por proceso (nvidia-smi pmon). {} si la 3080 está en VFIO."""
+    """{vmid: sm%} sumando sm por proceso (nvidia-smi pmon). {} si la GPU está en VFIO."""
     try:
         r = subprocess.run(["nvidia-smi", "pmon", "-c", "1", "-s", "u"],
                            capture_output=True, text=True, timeout=4)
@@ -442,7 +440,7 @@ def _fetch_occupancy():
 
 
 def _host_stats():
-    """RAM/carga/disco/hostname del HOST PVE (vía SSH) para la barra inferior del panel."""
+    """RAM/carga/disco/hostname del HOST PVE para la barra inferior del panel."""
     mem_total = mem_avail = disk_total = disk_used = 0
     load1 = 0.0
     cpus = 1
@@ -505,8 +503,22 @@ def _gpu_totals():
     return {"util": 0, "mem_used": 0, "mem_total": 0, "temp": 0, "power": 0.0, "vfio": True}
 
 
+def _nombres() -> dict[int, str]:
+    return {m["id"]: (m.get("label") or m.get("name") or "") for m in _list_cache["data"] or []}
+
+
+@app.get("/stats")
+def get_stats(x_api_key: Optional[str] = Header(None)):
+    """Todas las medidas del host, tomadas cada segundo."""
+    _auth(x_api_key)
+    d = stats_host.leer(_nombres)
+    if not d:
+        raise HTTPException(503, "sin medidas todavia")
+    return d
+
+
 @app.get("/gpu")
 def get_gpu(x_api_key: Optional[str] = Header(None)):
-    """Estado agregado de la RTX 3080 (util, VRAM, temp, potencia)."""
+    """Estado agregado de la GPU (util, VRAM, temp, potencia)."""
     _auth(x_api_key)
     return {"gpu": _gpu_totals()}
